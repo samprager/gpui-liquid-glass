@@ -5072,6 +5072,20 @@ pub enum LiquidGlassVariant {
     ClearTinted = 3,
     /// No material or elevation.
     Identity = 4,
+    /// Smoky graphite glass for dark interfaces: the blurred backdrop is
+    /// pulled toward a cool slate body and capped in brightness, with a
+    /// luminous specular rim lit from the top left. Put light text on it.
+    Dark = 5,
+    /// Cool, bright white frosted glass for light interfaces, with no warm
+    /// cast: the blurred backdrop is lifted toward a blue-white body. Put dark
+    /// text on it.
+    Frost = 6,
+    /// A clearer, more refractive [`LiquidGlassVariant::Dark`] for small
+    /// floating readouts: less blur, stronger edge lensing and dispersion.
+    DarkClear = 7,
+    /// A clearer, more refractive [`LiquidGlassVariant::Frost`] for small
+    /// floating readouts.
+    FrostClear = 8,
 }
 
 /// A live GPU-backed liquid-glass backdrop material.

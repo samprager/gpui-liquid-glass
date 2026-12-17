@@ -85,7 +85,12 @@ float2 liquid_glass_normal(float2 point, float2 half_size, float radius) {
            - liquid_glass_sdf(point - float2(epsilon, 0.0), half_size, radius);
   float dy = liquid_glass_sdf(point + float2(0.0, epsilon), half_size, radius)
            - liquid_glass_sdf(point - float2(0.0, epsilon), half_size, radius);
-  return normalize(float2(dx, dy) + float2(1e-6));
+  // On the medial axis both differences are zero; normalize() of the tiny
+  // vector there came out NaN under fast math and sampled black, which drew
+  // a one-pixel dash across the center of wide rectangles.
+  float2 gradient = float2(dx, dy);
+  float length_squared = dot(gradient, gradient);
+  return length_squared > 1e-8 ? gradient * rsqrt(length_squared) : float2(0.0, -1.0);
 }
 
 float3 sample_liquid_gaussian(texture2d<float> source, sampler source_sampler,
@@ -96,6 +101,102 @@ float3 sample_liquid_gaussian(texture2d<float> source, sampler source_sampler,
   float sigma = 8.0 * scale;
   float stride = 3.0 * scale;
   for (int tap = -8; tap <= 8; tap++) {
+    float offset = float(tap) * stride;
+    float weight = exp(-0.5 * (offset * offset) / (sigma * sigma));
+    color += source.sample(source_sampler, (pixel + axis * offset) / viewport_size).rgb * weight;
+    total += weight;
+  }
+  return color / total;
+}
+
+// Parameters of the Dark / Frost material family (variants 5..8). Colors are
+// in the same sRGB-encoded space as the rest of the glass shading; lengths are
+// in points and scaled by material_scale.
+struct LiquidGlassLook {
+  float3 body;          // body tint the backdrop is pulled toward
+  float keep;           // fraction of the backdrop's deviation from the body kept
+  float saturation;     // backdrop saturation gain before tinting (vibrancy)
+  float luma_cap;       // adaptive ceiling on body luma (dark materials)
+  float luma_floor;     // adaptive floor on body luma (light materials)
+  float blur;           // blur sigma multiplier; 1.0 is an 8 pt sigma
+  float bevel;          // width of the lens bevel inside the rim
+  float refraction;     // backdrop displacement at the rim
+  float dispersion;     // fractional red/blue spread of that displacement
+  float rim_key;        // specular rim on edges facing the light (top left)
+  float rim_fill;       // specular rim on the far edges (bottom right)
+  float rim_ambient;    // specular rim all around
+  float rim_width;      // e-folding width of the rim
+  float3 glow_color;    // inner glow color across the bevel
+  float glow;           // inner glow amount
+  float sheen;          // top-down brightening
+  float shade_rim;      // darkening of the far edges, outlines light glass
+  float shadow;         // drop shadow opacity
+};
+
+LiquidGlassLook liquid_glass_look(uint variant) {
+  LiquidGlassLook l;
+  switch (variant) {
+    case 6: // Frost
+      l.body = float3(0.955, 0.968, 0.988);
+      l.keep = 0.26; l.saturation = 1.15; l.luma_cap = 1.0; l.luma_floor = 0.80;
+      l.blur = 1.6; l.bevel = 18.0; l.refraction = 10.0; l.dispersion = 0.0;
+      l.rim_key = 0.85; l.rim_fill = 0.45; l.rim_ambient = 0.25; l.rim_width = 1.0;
+      l.glow_color = float3(1.0); l.glow = 0.12; l.sheen = 0.04;
+      l.shade_rim = 0.10; l.shadow = 0.20;
+      break;
+    case 7: // DarkClear
+      l.body = float3(0.090, 0.100, 0.130);
+      l.keep = 0.55; l.saturation = 1.30; l.luma_cap = 0.22; l.luma_floor = 0.0;
+      l.blur = 0.6; l.bevel = 16.0; l.refraction = 20.0; l.dispersion = 0.12;
+      l.rim_key = 0.75; l.rim_fill = 0.35; l.rim_ambient = 0.12; l.rim_width = 0.9;
+      l.glow_color = float3(0.55, 0.65, 0.85); l.glow = 0.06; l.sheen = 0.04;
+      l.shade_rim = 0.0; l.shadow = 0.40;
+      break;
+    case 8: // FrostClear
+      l.body = float3(0.970, 0.980, 1.0);
+      l.keep = 0.45; l.saturation = 1.20; l.luma_cap = 1.0; l.luma_floor = 0.80;
+      l.blur = 0.6; l.bevel = 16.0; l.refraction = 20.0; l.dispersion = 0.12;
+      l.rim_key = 0.95; l.rim_fill = 0.50; l.rim_ambient = 0.30; l.rim_width = 1.0;
+      l.glow_color = float3(1.0); l.glow = 0.08; l.sheen = 0.03;
+      l.shade_rim = 0.14; l.shadow = 0.14;
+      break;
+    default: // 5: Dark
+      l.body = float3(0.125, 0.140, 0.175);
+      l.keep = 0.32; l.saturation = 1.35; l.luma_cap = 0.24; l.luma_floor = 0.0;
+      l.blur = 1.6; l.bevel = 18.0; l.refraction = 10.0; l.dispersion = 0.0;
+      l.rim_key = 0.75; l.rim_fill = 0.32; l.rim_ambient = 0.12; l.rim_width = 0.9;
+      l.glow_color = float3(0.55, 0.65, 0.85); l.glow = 0.08; l.sheen = 0.05;
+      l.shade_rim = 0.0; l.shadow = 0.45;
+      break;
+  }
+  return l;
+}
+
+bool liquid_glass_is_family(uint variant) {
+  return variant >= 5 && variant <= 8;
+}
+
+// Blur scale for the separable backdrop blur. The original variants keep
+// their 8 pt sigma; the Dark / Frost family sets its own.
+float liquid_glass_blur_scale(LiquidGlass material) {
+  if (liquid_glass_is_family(material.variant)) {
+    return material.material_scale * liquid_glass_look(material.variant).blur;
+  }
+  return material.material_scale;
+}
+
+// Denser Gaussian for the Dark / Frost family: tap spacing of at most 1.5
+// device pixels (up to 24 taps per side), so hard backdrop edges such as a
+// plot border blur smoothly instead of in tap-stride steps.
+float3 sample_liquid_gaussian_fine(texture2d<float> source, sampler source_sampler,
+                                   float2 pixel, float2 viewport_size,
+                                   float2 axis, float scale) {
+  float sigma = 8.0 * scale;
+  int taps = clamp(int(ceil(3.0 * sigma / 1.5)), 4, 24);
+  float stride = 3.0 * sigma / float(taps);
+  float3 color = float3(0.0);
+  float total = 0.0;
+  for (int tap = -taps; tap <= taps; tap++) {
     float offset = float(tap) * stride;
     float weight = exp(-0.5 * (offset * offset) / (sigma * sigma));
     color += source.sample(source_sampler, (pixel + axis * offset) / viewport_size).rgb * weight;
@@ -129,13 +230,23 @@ fragment float4 liquid_glass_blur_fragment(
   constexpr sampler backdrop_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
   LiquidGlass material = materials[input.material_id];
   float2 viewport_size = float2(viewport_size_raw->width, viewport_size_raw->height);
-  float3 color = sample_liquid_gaussian(
-    backdrop, backdrop_sampler, input.position.xy, viewport_size,
-    float2(1.0, 0.0), material.material_scale);
+  float3 color = liquid_glass_is_family(material.variant)
+    ? sample_liquid_gaussian_fine(
+        backdrop, backdrop_sampler, input.position.xy, viewport_size,
+        float2(1.0, 0.0), liquid_glass_blur_scale(material))
+    : sample_liquid_gaussian(
+        backdrop, backdrop_sampler, input.position.xy, viewport_size,
+        float2(1.0, 0.0), material.material_scale);
   return float4(color, 1.0);
 }
 
+float liquid_glass_shadow_alpha_with(LiquidGlass material, float2 position, float opacity);
+
 float liquid_glass_shadow_alpha(LiquidGlass material, float2 position) {
+  return liquid_glass_shadow_alpha_with(material, position, 56.0 / 255.0);
+}
+
+float liquid_glass_shadow_alpha_with(LiquidGlass material, float2 position, float opacity) {
   float2 origin = float2(material.shadow_bounds.origin.x, material.shadow_bounds.origin.y);
   float2 size = float2(material.shadow_bounds.size.width, material.shadow_bounds.size.height);
   float2 half_size = size * 0.5;
@@ -154,7 +265,7 @@ float liquid_glass_shadow_alpha(LiquidGlass material, float2 position) {
            * gaussian(y, blur_radius) * step;
     y += step;
   }
-  return alpha * (56.0 / 255.0);
+  return alpha * opacity;
 }
 
 float3 shade_liquid_glass_sample(
@@ -198,6 +309,94 @@ float3 shade_liquid_glass_sample(
   return color;
 }
 
+float3 liquid_glass_family_sample(texture2d<float> blurred, sampler source_sampler,
+                                  float2 pixel, float2 offset, float dispersion,
+                                  float2 viewport_size, float blur_scale) {
+  if (dispersion <= 0.0 || dot(offset, offset) < 1e-4) {
+    return sample_liquid_gaussian_fine(blurred, source_sampler, pixel - offset, viewport_size,
+                                  float2(0.0, 1.0), blur_scale);
+  }
+  float r = sample_liquid_gaussian_fine(blurred, source_sampler, pixel - offset * (1.0 + dispersion),
+                                   viewport_size, float2(0.0, 1.0), blur_scale).r;
+  float g = sample_liquid_gaussian_fine(blurred, source_sampler, pixel - offset,
+                                   viewport_size, float2(0.0, 1.0), blur_scale).g;
+  float b = sample_liquid_gaussian_fine(blurred, source_sampler, pixel - offset * (1.0 - dispersion),
+                                   viewport_size, float2(0.0, 1.0), blur_scale).b;
+  return float3(r, g, b);
+}
+
+// The Dark / Frost material family: adaptive body tint over a blurred,
+// edge-lensed backdrop, with a light-direction specular rim.
+float4 liquid_glass_family_fragment(LiquidGlassFragmentInput input,
+                                    LiquidGlass material,
+                                    float2 viewport_size,
+                                    texture2d<float> blurred) {
+  constexpr sampler backdrop_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
+  LiquidGlassLook look = liquid_glass_look(material.variant);
+  float scale = material.material_scale;
+  float shadow_alpha = liquid_glass_shadow_alpha_with(material, input.position.xy, look.shadow);
+  float2 origin = float2(material.glass_bounds.origin.x, material.glass_bounds.origin.y);
+  float2 size = float2(material.glass_bounds.size.width, material.glass_bounds.size.height);
+  float2 half_size = size * 0.5;
+  float2 point = input.position.xy - origin - half_size;
+  float distance = -liquid_glass_sdf(point, half_size, material.corner_radius);
+  if (distance < -0.5) {
+    return float4(0.0, 0.0, 0.0, shadow_alpha * material.opacity);
+  }
+
+  // Lens: a circular-arc profile, so the displacement climbs steeply at the rim.
+  float edge = saturate(1.0 - distance / (look.bevel * scale));
+  float lens = 1.0 - sqrt(saturate(1.0 - edge * edge));
+  float2 normal = liquid_glass_normal(point, half_size, material.corner_radius);
+  float2 offset = normal * look.refraction * scale * lens;
+  float3 color = liquid_glass_family_sample(
+    blurred, backdrop_sampler, input.position.xy, offset, look.dispersion,
+    viewport_size, scale * look.blur);
+
+  // Body: vibrancy, then pull toward the body tint.
+  const float3 luma_weights = float3(0.2126, 0.7152, 0.0722);
+  float luma = dot(color, luma_weights);
+  color = luma + (color - luma) * look.saturation;
+  color = mix(look.body, color, look.keep);
+
+  // Adaptive legibility: soft-knee ceiling (dark) or floor (light) on luma.
+  luma = max(dot(color, luma_weights), 1e-4);
+  if (luma > look.luma_cap) {
+    float target = look.luma_cap + (luma - look.luma_cap) * 0.25;
+    color *= target / luma;
+  }
+  if (luma < look.luma_floor) {
+    float target = look.luma_floor - (look.luma_floor - luma) * 0.25;
+    color = 1.0 - (1.0 - color) * (1.0 - target) / max(1.0 - luma, 1e-4);
+  }
+
+  // Sheen from the top and inner glow across the bevel.
+  float y = saturate((point.y + half_size.y) / max(size.y, 1.0));
+  color = mix(color, float3(1.0), look.sheen * (1.0 - y) * (1.0 - y));
+  color = mix(color, look.glow_color, look.glow * pow(edge, 2.0));
+
+  // Specular rim lit from the top left, with a weaker reflection opposite.
+  float2 light = normalize(float2(-1.0, -1.25));
+  float facing = dot(normal, light);
+  float inside = max(distance, 0.0);
+  float rim_profile = exp(-inside / (look.rim_width * scale));
+  float rim = rim_profile * (look.rim_key * pow(saturate(facing), 1.5)
+                           + look.rim_fill * pow(saturate(-facing), 1.5)
+                           + look.rim_ambient);
+  color = mix(color, float3(1.0), saturate(rim));
+  float shade_profile = exp(-inside / (2.5 * look.rim_width * scale));
+  color *= 1.0 - look.shade_rim * shade_profile * pow(saturate(-facing), 1.2);
+
+  float interaction_glow = material.interaction * (0.055 + pow(edge, 2.2) * 0.12);
+  color = mix(color, float3(1.0), interaction_glow);
+  float alpha = saturate(distance);
+  float4 glass_color = float4(saturate(color) * alpha, alpha);
+  float4 shadow_color = float4(0.0, 0.0, 0.0, shadow_alpha);
+  float4 composite = glass_color + shadow_color * (1.0 - glass_color.a);
+  composite.a *= material.opacity;
+  return composite;
+}
+
 fragment float4 liquid_glass_fragment(
     LiquidGlassFragmentInput input [[stage_in]],
     constant LiquidGlass *materials [[buffer(LiquidGlassInputIndex_Materials)]],
@@ -206,6 +405,10 @@ fragment float4 liquid_glass_fragment(
     texture2d<float> blurred [[texture(LiquidGlassInputIndex_Blur)]]) {
   constexpr sampler backdrop_sampler(coord::normalized, address::clamp_to_edge, filter::linear);
   LiquidGlass material = materials[input.material_id];
+  if (liquid_glass_is_family(material.variant)) {
+    return liquid_glass_family_fragment(
+      input, material, float2(viewport_size_raw->width, viewport_size_raw->height), blurred);
+  }
   float shadow_alpha = liquid_glass_shadow_alpha(material, input.position.xy);
   bool clear = material.variant == 1 || material.variant == 3;
   bool tinted = material.variant >= 2;

@@ -1439,7 +1439,8 @@ impl MetalRenderer {
 }
 
 fn liquid_glass_uses_blur(material: &LiquidGlass) -> bool {
-    material.variant == 0 || material.variant == 2
+    // Regular, RegularTinted, and the Dark/Frost family (5..=8).
+    material.variant == 0 || material.variant == 2 || (5..=8).contains(&material.variant)
 }
 
 fn new_command_encoder<'a>(
